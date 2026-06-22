@@ -37,6 +37,36 @@ function daysInMonth(year: number, month: number): number {
   return new Date(Date.UTC(year, month, 0)).getUTCDate();
 }
 
+type SafeJson<T> = { ok: boolean; status: number; data: T | null; rawError?: string };
+
+/** Lê a resposta como JSON sem rebentar. Os endpoints pesados (plan/dispatch)
+ *  podem estourar o limite de 60s do serverless e devolver uma página de erro
+ *  da plataforma em texto ("An error occurred...") em vez de JSON — aí
+ *  `r.json()` atira "Unexpected token 'A'... is not valid JSON", que esconde a
+ *  causa real e aborta o ciclo todo. Aqui lemos texto primeiro e devolvemos uma
+ *  mensagem accionável (status + excerto) quando o corpo não é JSON. */
+async function readJsonSafe<T = Record<string, unknown>>(r: Response): Promise<SafeJson<T>> {
+  const text = await r.text();
+  if (!text) return { ok: r.ok, status: r.status, data: null };
+  try {
+    return { ok: r.ok, status: r.status, data: JSON.parse(text) as T };
+  } catch {
+    const snippet = text.replace(/\s+/g, " ").trim().slice(0, 140);
+    const likelyTimeout =
+      r.status === 502 || r.status === 504 ||
+      /timeout|timed out|FUNCTION_INVOCATION/i.test(text);
+    const hint = likelyTimeout
+      ? " — provável timeout do servidor (>60s). Corre de novo; a 2ª corrida usa cache e é mais rápida."
+      : "";
+    return {
+      ok: false,
+      status: r.status,
+      data: null,
+      rawError: `HTTP ${r.status}: ${snippet || "resposta não-JSON"}${hint}`,
+    };
+  }
+}
+
 function todayMaputo(): { year: number; month: number; day: number } {
   const fmt = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Africa/Maputo",
@@ -209,26 +239,40 @@ export default function RangeBulkPanel({ brand }: { brand: BrandSlug }) {
     setErrors([]);
     const collected: string[] = [];
     try {
+      // Por-semana isolado: um timeout numa semana não pode abortar as
+      // restantes (cada semana grava o seu plano server-side).
       for (const week of weeks) {
-        const r = await fetch("/api/admin/weekly/plan", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ week, year, brands: [brand] }),
-        });
-        const j = await r.json();
-        if (!r.ok) {
-          collected.push(`W${week}: ${j.erro || `HTTP ${r.status}`}`);
-          continue;
-        }
-        if (j.errors?.length) {
-          collected.push(
-            ...j.errors.map((e: { message: string }) => `W${week}: ${e.message}`),
-          );
-        }
-        if (Array.isArray(j.loranneSkippedAlbums) && j.loranneSkippedAlbums.length > 0) {
-          collected.push(
-            `W${week}: ℹ Álbuns sem MP3 (ignorados): ${j.loranneSkippedAlbums.join(", ")}`,
-          );
+        try {
+          const r = await fetch("/api/admin/weekly/plan", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ week, year, brands: [brand] }),
+          });
+          const { ok, data, rawError } = await readJsonSafe<{
+            erro?: string;
+            errors?: { message: string }[];
+            loranneSkippedAlbums?: string[];
+          }>(r);
+          if (rawError) {
+            collected.push(`W${week}: ${rawError}`);
+            continue;
+          }
+          if (!ok) {
+            collected.push(`W${week}: ${data?.erro || `HTTP ${r.status}`}`);
+            continue;
+          }
+          if (data?.errors?.length) {
+            collected.push(
+              ...data.errors.map((e) => `W${week}: ${e.message}`),
+            );
+          }
+          if (Array.isArray(data?.loranneSkippedAlbums) && data.loranneSkippedAlbums.length > 0) {
+            collected.push(
+              `W${week}: ℹ Álbuns sem MP3 (ignorados): ${data.loranneSkippedAlbums.join(", ")}`,
+            );
+          }
+        } catch (e) {
+          collected.push(`W${week}: ${(e as Error).message}`);
         }
       }
       if (collected.length > 0) setErrors(collected);
@@ -247,14 +291,22 @@ export default function RangeBulkPanel({ brand }: { brand: BrandSlug }) {
       const collected: string[] = [];
       try {
         for (const week of weeks) {
-          const r = await fetch("/api/admin/weekly/dispatch", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ week, year, brands: [brand], rerenderAll }),
-          });
-          const j = await r.json();
-          if (!r.ok) {
-            collected.push(`W${week}: ${j.erro || `HTTP ${r.status}`}`);
+          try {
+            const r = await fetch("/api/admin/weekly/dispatch", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              // O route lê `body.force` — não `rerenderAll`. Sem este nome o
+              // botão "Re-render tudo" nunca resetava os renderJobs.
+              body: JSON.stringify({ week, year, brands: [brand], force: rerenderAll }),
+            });
+            const { ok, data, rawError } = await readJsonSafe<{ erro?: string }>(r);
+            if (rawError) {
+              collected.push(`W${week}: ${rawError}`);
+            } else if (!ok) {
+              collected.push(`W${week}: ${data?.erro || `HTTP ${r.status}`}`);
+            }
+          } catch (e) {
+            collected.push(`W${week}: ${(e as Error).message}`);
           }
         }
         if (collected.length > 0) setErrors(collected);
@@ -289,15 +341,25 @@ export default function RangeBulkPanel({ brand }: { brand: BrandSlug }) {
           ...(packDays && packDays.length > 0 ? { days: packDays } : {}),
         }),
       });
-      const j = await r.json();
-      if (!r.ok) throw new Error(j.erro || `HTTP ${r.status}`);
-      const out = j[brand];
+      type BrandPackOut = {
+        erro?: string;
+        url?: string;
+        zipName?: string;
+        totalPosts?: number;
+        perWeek?: ZipOutput["perWeek"];
+      };
+      const { ok, data, rawError } = await readJsonSafe<
+        { erro?: string } & Partial<Record<BrandSlug, BrandPackOut>>
+      >(r);
+      if (rawError) throw new Error(rawError);
+      if (!ok) throw new Error(data?.erro || `HTTP ${r.status}`);
+      const out = data?.[brand];
       if (out?.erro) throw new Error(out.erro);
       if (out?.url) {
         setZipOutput({
           url: out.url,
-          zipName: out.zipName,
-          totalPosts: out.totalPosts,
+          zipName: out.zipName ?? "pacote.zip",
+          totalPosts: out.totalPosts ?? 0,
           perWeek: out.perWeek || [],
         });
       }
