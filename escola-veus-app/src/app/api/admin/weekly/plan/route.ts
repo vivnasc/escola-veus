@@ -54,6 +54,20 @@ type Body = {
 const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const BUCKET_AUDIOS = "audios";
 
+/** Falha graciosa por tempo: liberta o budget dos 60s do serverless quando
+ *  uma chamada Claude encrava. Sem isto, um único synopsis lento estoura a
+ *  função toda e a plataforma devolve uma página de erro em texto (que o
+ *  cliente via como "Unexpected token ... is not valid JSON"). */
+function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} excedeu ${ms}ms`)), ms);
+    p.then(
+      (v) => { clearTimeout(timer); resolve(v); },
+      (e) => { clearTimeout(timer); reject(e); },
+    );
+  });
+}
+
 async function listAlbumTracks(albumSlug: string) {
   const admin = createSupabaseAdminClient();
   if (!admin) throw new Error("SUPABASE_SERVICE_ROLE_KEY não configurada.");
@@ -101,12 +115,18 @@ export async function POST(req: NextRequest) {
       // falhava com "Sem MP3 nenhum em audios/albums/<slug>/".
       // Listamos uma vez por álbum único (paralelo) e filtramos a rotação.
       const uniqueAlbums = [...new Set(LORANNE_ROTATION.map((e) => e.albumSlug))];
+      // Guarda as listas de faixas do pre-flight para reutilizar abaixo — sem
+      // isto, cada um dos 7 dias voltava a chamar listAlbumTracks do mesmo
+      // álbum (7 round-trips Supabase redundantes na parte mais quente).
+      const tracksByAlbum = new Map<string, Awaited<ReturnType<typeof listAlbumTracks>>>();
       const availResults = await Promise.all(
         uniqueAlbums.map(async (slug) => {
           try {
             const tracks = await listAlbumTracks(slug);
+            tracksByAlbum.set(slug, tracks);
             return { slug, has: tracks.length > 0 };
           } catch {
+            tracksByAlbum.set(slug, []);
             return { slug, has: false };
           }
         }),
@@ -147,7 +167,9 @@ export async function POST(req: NextRequest) {
         const albumTitle = getAlbumTitle(entry.albumSlug);
         const mood = getDayMood(DAY_ORDER.indexOf(day));
         try {
-          const tracks = await listAlbumTracks(entry.albumSlug);
+          // Reutiliza a listagem do pre-flight; o await é só fallback defensivo.
+          const tracks = tracksByAlbum.get(entry.albumSlug)
+            ?? await listAlbumTracks(entry.albumSlug);
           if (tracks.length === 0) {
             throw new Error(`Sem MP3 nenhum em audios/albums/${entry.albumSlug}/`);
           }
@@ -202,9 +224,13 @@ export async function POST(req: NextRequest) {
           const fullLyrics = ALL_LYRICS[`${entry.albumSlug}/${actualTrackNumber}`] || "";
           if (fullLyrics) {
             try {
-              synopsis = await generateLoranneSynopsis({
-                lyrics: fullLyrics, trackTitle, albumTitle, lang,
-              });
+              synopsis = await withTimeout(
+                generateLoranneSynopsis({
+                  lyrics: fullLyrics, trackTitle, albumTitle, lang,
+                }),
+                20_000,
+                "synopsis Claude",
+              );
             } catch (e) {
               synopsisError = e instanceof Error ? e.message : String(e);
             }
